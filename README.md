@@ -1,6 +1,6 @@
 # Local Channel Editor
 
-A Telegram plugin for exteraGram that changes channel names and icons on your device and hides message text in channel notifications. Tested on AyuGram.
+A Telegram plugin for extraGram that changes channel names and icons on your device and hides message text in channel notifications. Tested on AyuGram.
 
 ## Features
 
