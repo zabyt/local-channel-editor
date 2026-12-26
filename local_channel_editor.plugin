@@ -1,0 +1,565 @@
+import json
+import os
+import re
+import shutil
+import time
+
+from base_plugin import BasePlugin, MenuItemData, MenuItemType, MethodHook
+from android_utils import log, run_on_ui_thread
+from hook_utils import find_class
+from ui.settings import Header, Divider, Switch, Input, Text
+from java import jclass
+
+__id__ = "local_channel_editor"
+__name__ = "Local Channel Editor"
+__description__ = "Change channel names and icons on your device, and hide message text in channel notifications."
+__author__ = "zabyt"
+__version__ = "1.3.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+
+TG = "org.telegram.messenger."
+AndroidUtilities = jclass(TG + "AndroidUtilities")
+ApplicationLoader = jclass(TG + "ApplicationLoader")
+ImageLocation = jclass(TG + "ImageLocation")
+FileLoader = jclass(TG + "FileLoader")
+ImageLoader = jclass(TG + "ImageLoader")
+MessagesController = jclass(TG + "MessagesController")
+NotificationCenter = jclass(TG + "NotificationCenter")
+UserConfig = jclass(TG + "UserConfig")
+Chat = jclass("org.telegram.tgnet.TLRPC$Chat")
+Notification = jclass("android.app.Notification")
+Bitmap = jclass("android.graphics.Bitmap")
+BitmapConfig = jclass("android.graphics.Bitmap$Config")
+BitmapFactory = jclass("android.graphics.BitmapFactory")
+BitmapShader = jclass("android.graphics.BitmapShader")
+TileMode = jclass("android.graphics.Shader$TileMode")
+CompressFormat = jclass("android.graphics.Bitmap$CompressFormat")
+Canvas = jclass("android.graphics.Canvas")
+Paint = jclass("android.graphics.Paint")
+File = jclass("java.io.File")
+FileOutputStream = jclass("java.io.FileOutputStream")
+Integer = jclass("java.lang.Integer")
+
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+ICON_SIZE = 640
+STORAGE = "/storage/emulated/0"
+GROUP_SUMMARY = 0x200
+CONTENT = (
+    "android.text", "android.bigText", "android.subText", "android.summaryText",
+    "android.infoText", "android.textLines", "android.messages",
+    "android.messages.historic", "android.picture", "android.pictureIcon",
+    "android.template", "android.title.big", "android.conversationTitle",
+    "android.wearable.EXTENSIONS", "android.car.EXTENSIONS",
+)
+
+
+class _Hook(MethodHook):
+
+    def __init__(self, before=None, after=None):
+        super().__init__()
+        self.before, self.after = before, after
+
+    def before_hooked_method(self, param):
+        self._run(self.before, param)
+
+    def after_hooked_method(self, param):
+        self._run(self.after, param)
+
+    @staticmethod
+    def _run(callback, param):
+        if callback:
+            try:
+                callback(param)
+            except Exception as e:
+                log(f"[ChannelEditor] {e}")
+
+
+class LocalChannelEditorPlugin(BasePlugin):
+
+    def on_plugin_load(self):
+        files = str(ApplicationLoader.applicationContext.getFilesDir().getAbsolutePath())
+        self.dir = os.path.join(files, "local_channel_editor")
+        self.copy_dir = os.path.join(self.dir, "copies")
+        os.makedirs(self.copy_dir, exist_ok=True)
+        self.data = self._json("channels")
+        self.originals = self._json("originals")
+        self.photo_keys = {}
+        self.failed = []
+        self.reports = json.loads(self.get_setting("reports", "") or "[]")
+        self.active = bool(self.get_setting("enabled", True))
+        self._import_old_icons(os.path.join(files, "local_channel_icons"))
+
+        self.installed, self.round_cache = {}, {}
+        for name in ("notify", "notifyAsUser"):
+            self._hook("android.app.NotificationManager", name, before=self._checked_notify)
+        self._rebuild()
+
+        self.add_menu_item(MenuItemData(
+            menu_type=MenuItemType.PROFILE_ACTION_MENU, text="Customize Channel",
+            icon="msg_edit", on_click=self._on_menu))
+        self._refresh()
+
+    def on_plugin_unload(self):
+        self.active = False
+        self._restore(list(self.data))
+        self._refresh()
+
+    def _hook(self, cls, method, before=None, after=None):
+        try:
+            found = self.hook_all_methods(find_class(cls), method, _Hook(before, after))
+            if not found:
+                raise LookupError("method not found")
+            return list(found)
+        except Exception as e:
+            if method not in self.failed:
+                self.failed.append(method)
+            log(f"[ChannelEditor] could not hook {method}: {e}")
+            return []
+
+    def _group(self, group):
+        if group == "names":
+            m = TG + "MessagesController"
+            return [(m, "getChat", None, lambda p: self._rename(p.getResult())),
+                    (m, "putChats", None, self._on_put_chats)]
+        if group == "icons":
+            return [
+                (TG + "ImageLocation", "getForChat", None, self._on_location),
+                (TG + "ImageLocation", "getForUserOrChat", None, self._on_location),
+                (TG + "ImageReceiver", "setForUserOrChat", None, self._on_receiver),
+                (TG + "FileLoader", "getPathToAttach", self._on_file_path, None),
+                (TG + "ImageLoader", "getImageFromMemory", self._on_memory, None)]
+        return [(TG + "NotificationsController", name, lambda _: self._sync(), None)
+                for name in ("showOrUpdateNotification", "showExtraNotifications")]
+
+    def _rebuild(self):
+        entries = self.data.items() if self.active else ()
+        self.names = {int(k): v["name"] for k, v in entries if v.get("name")}
+        entries = self.data.items() if self.active else ()
+        self.icons = {int(k): v["icon"] for k, v in entries
+                      if os.path.isfile(v.get("icon", ""))}
+        self.round_cache.clear()
+        wanted = {"names": self.names, "icons": self.icons,
+                  "notifications": self.names or self.icons}
+        for group, needed in wanted.items():
+            if needed and group not in self.installed:
+                self.installed[group] = [
+                    hook for spec in self._group(group) for hook in self._hook(*spec)]
+            elif not needed and group in self.installed:
+                for hook in self.installed.pop(group):
+                    self.unhook_method(hook)
+
+
+    def _json(self, key):
+        try:
+            return json.loads(self.get_setting(key, "") or "{}")
+        except ValueError:
+            return {}
+
+    def _store(self):
+        self.set_setting("channels", json.dumps(self.data))
+        self.set_setting("originals", json.dumps(self.originals))
+
+    def _import_old_icons(self, old_dir):
+        path = os.path.join(old_dir, "mappings.json")
+        if self.get_setting("imported", False) or not os.path.isfile(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as f:
+                for key, name in json.load(f).items():
+                    source = os.path.join(old_dir, os.path.basename(name))
+                    if key.isdigit() and os.path.isfile(source):
+                        dest = os.path.join(self.dir, os.path.basename(name))
+                        shutil.copyfile(source, dest)
+                        self.data.setdefault(key, {})["icon"] = dest
+            self._store()
+            self.set_setting("imported", True)
+        except Exception as e:
+            log(f"[ChannelEditor] icon import failed: {e}")
+
+
+    def _accounts(self):
+        return [i for i in range(UserConfig.MAX_ACCOUNT_COUNT)
+                if UserConfig.getInstance(i).isClientActivated()]
+
+    def _chat(self, key):
+        for account in self._accounts():
+            chat = MessagesController.getInstance(account).getChat(int(key))
+            if chat is not None:
+                return chat
+        return None
+
+    def _dialog_chats(self, accounts):
+        for account in accounts:
+            controller = MessagesController.getInstance(account)
+            dialogs = controller.getAllDialogs()
+            for i in range(dialogs.size()):
+                dialog_id = dialogs.get(i).id
+                chat = controller.getChat(-dialog_id) if dialog_id < 0 else None
+                if chat is not None:
+                    yield chat
+
+
+    def _rename(self, chat):
+        if chat is None or not self.active:
+            return
+        name = self.names.get(chat.id)
+        if name and chat.title != name:
+            key = str(chat.id)
+            if self.originals.get(key) != chat.title:
+                self.originals[key] = chat.title
+                self._store()
+            chat.title = name
+
+    def _sync(self):
+        for key in list(self.data):
+            for account in self._accounts():
+                chat = MessagesController.getInstance(account).getChat(int(key))
+                if chat is not None:
+                    self._rename(chat)
+                    self._remember_photo(chat)
+
+    def _restore(self, keys):
+        was_active, self.active = self.active, False
+        for key in keys:
+            for account in self._accounts():
+                chat = MessagesController.getInstance(account).getChat(int(key))
+                if chat is not None and key in self.originals:
+                    chat.title = self.originals[key]
+        self.active = was_active
+
+    def _on_put_chats(self, param):
+        chats = param.args[0]
+        if chats is not None:
+            for i in range(chats.size()):
+                chat = chats.get(i)
+                self._rename(chat)
+                if chat.id in self.names:
+                    self._chat(chat.id)
+
+
+    def _remember_photo(self, chat):
+        if chat.photo is None:
+            return
+        for loc in (chat.photo.photo_small, chat.photo.photo_big):
+            if loc is not None and loc.volume_id:
+                self.photo_keys[(loc.volume_id, loc.local_id)] = chat.id
+
+    def _on_location(self, param):
+        chat = param.args[0]
+        if chat is not None and isinstance(chat, Chat):
+            path = self.icons.get(chat.id)
+            if path:
+                self._remember_photo(chat)
+                param.setResult(ImageLocation.getForPath(path))
+
+    def _on_receiver(self, param):
+        args = param.args
+        if len(args) < 2 or args[0] is None or args[1] is None:
+            return
+        if isinstance(args[0], Chat):
+            path = self.icons.get(args[0].id)
+            if path:
+                param.thisObject.setImage(
+                    ImageLocation.getForPath(path), "100_100", args[1], None, args[0], 1)
+
+    def _icon_for_location(self, location):
+        volume = getattr(location, "volume_id", None)
+        if volume is None:
+            return None
+        return self.icons.get(self.photo_keys.get((volume, location.local_id)))
+
+    def _on_file_path(self, param):
+        source = self._icon_for_location(param.args[0])
+        if source:
+            copy = os.path.join(self.copy_dir, os.path.basename(source))
+            if not os.path.isfile(copy):
+                shutil.copyfile(source, copy)
+            param.setResult(File(copy))
+
+    def _on_memory(self, param):
+        if self._icon_for_location(param.args[0]):
+            param.setResult(None)
+
+    def _round(self, path):
+        if path in self.round_cache:
+            return self.round_cache[path]
+        source = BitmapFactory.decodeFile(path)
+        side = source.getWidth()
+        result = Bitmap.createBitmap(side, side, BitmapConfig.ARGB_8888)
+        paint = Paint(1)
+        paint.setShader(BitmapShader(source, TileMode.CLAMP, TileMode.CLAMP))
+        Canvas(result).drawCircle(side / 2, side / 2, side / 2, paint)
+        self.round_cache[path] = result
+        return result
+
+
+    def _log_report(self, line):
+        self.reports = (self.reports + [f"{time.strftime('%H:%M:%S')} {line}"])[-10:]
+        self.set_setting("reports", json.dumps(self.reports))
+
+    def _checked_notify(self, param):
+        try:
+            self._on_notify(param)
+        except Exception as e:
+            self._log_report(f"ERROR {type(e).__name__}: {e}")
+
+    def _on_notify(self, param):
+        if not self.active:
+            return
+        index, note = next((i, a) for i, a in enumerate(param.args) if hasattr(a, "extras"))
+        extras = note.extras
+        title = str(extras.getCharSequence("android.title") or "")
+        shortcut = str(note.getShortcutId() or "")
+        groups = self.get_setting("groups", False)
+
+        def wanted(c):
+            return groups or (c.broadcast and not c.megagroup)
+
+        found = re.search(r"-?\d+$", shortcut)
+        chat = None
+        if found:
+            dialog_id = int(found.group())
+            chat = self._chat(-dialog_id) if dialog_id < 0 else None
+        else:
+            for c in self._dialog_chats(self._accounts()):
+                if title == c.title or title.startswith(f"{c.title} ("):
+                    chat = c
+                    break
+
+        self._log_report(
+            f"title={title!r} id={shortcut!r} matched={chat is not None} "
+            f"flags={note.flags} style={extras.getString('android.template')}")
+
+        if chat is None:
+            if note.flags & GROUP_SUMMARY:
+                self._clean_summary(extras, wanted)
+            return
+
+        show = self.get_setting(f"show_{chat.id}", False)
+        hide = wanted(chat) and self.get_setting("hide", True) and not show
+        self._log_report(f"broadcast={chat.broadcast} megagroup={chat.megagroup} "
+                         f"show={show} hidden={hide}")
+
+        path = self.icons.get(chat.id)
+        if hide:
+            for field in CONTENT:
+                extras.remove(field)
+            extras.putCharSequence("android.title", chat.title)
+            note.tickerText = chat.title
+            param.args[index] = self._minimal(note, chat, path)
+            sent = param.args[index].extras
+            self._log_report(f"sent has_text={sent.getCharSequence('android.text') is not None} "
+                             f"style={sent.getString('android.template')}")
+        elif path:
+            builder = Notification.Builder.recoverBuilder(
+                ApplicationLoader.applicationContext, note)
+            builder.setLargeIcon(self._round(path))
+            param.args[index] = builder.build()
+
+    def _minimal(self, note, chat, path):
+        builder = Notification.Builder(
+            ApplicationLoader.applicationContext, note.getChannelId())
+        builder.setSmallIcon(note.getSmallIcon())
+        builder.setContentTitle(chat.title)
+        builder.setContentIntent(note.contentIntent)
+        builder.setDeleteIntent(note.deleteIntent)
+        builder.setAutoCancel(bool(note.flags & 16))
+        builder.setOnlyAlertOnce(bool(note.flags & 8))
+        builder.setGroup(note.getGroup())
+        builder.setGroupSummary(bool(note.flags & GROUP_SUMMARY))
+        builder.setWhen(note.when)
+        builder.setShowWhen(True)
+        icon = self._round(path) if path else note.getLargeIcon()
+        if icon is None:
+            icon = self._avatar(chat)
+        if icon is not None:
+            builder.setLargeIcon(icon)
+        return builder.build()
+
+    def _avatar(self, chat):
+        if chat.photo is None or chat.photo.photo_small is None:
+            return None
+        loader = FileLoader.getInstance(UserConfig.selectedAccount)
+        file = loader.getPathToAttach(chat.photo.photo_small, True)
+        return self._round(str(file.getAbsolutePath())) if file.exists() else None
+
+    def _clean_summary(self, extras, wanted):
+        if not self.get_setting("hide", True) \
+                or extras.getCharSequenceArray("android.textLines") is None:
+            return
+        names = sorted((str(c.title) for c in self._dialog_chats(self._accounts())
+                        if wanted(c) and not self.get_setting(f"show_{c.id}", False)),
+                       key=len, reverse=True)
+
+        def clean(line):
+            line = str(line)
+            return next((n for n in names if line.startswith((f"{n}:", f"{n} "))), line)
+
+        lines = extras.getCharSequenceArray("android.textLines")
+        if lines is not None:
+            extras.putCharSequenceArray("android.textLines", [clean(x) for x in lines])
+        for field in ("android.text", "android.bigText"):
+            text = extras.getCharSequence(field)
+            if text is not None:
+                extras.putCharSequence(field, clean(text))
+
+
+    def _refresh(self):
+        def post():
+            self._sync()
+            mask = (MessagesController.UPDATE_MASK_CHAT_NAME
+                    | MessagesController.UPDATE_MASK_AVATAR
+                    | MessagesController.UPDATE_MASK_CHAT_AVATAR)
+            for account in self._accounts():
+                NotificationCenter.getInstance(account).postNotificationName(
+                    NotificationCenter.updateInterfaces, Integer(mask))
+        run_on_ui_thread(post)
+
+    def _change(self, key, field, value):
+        self._restore([key])
+        entry = self.data.setdefault(key, {})
+        old = entry.pop(field, None)
+        if value:
+            entry[field] = value
+        elif field == "name":
+            self.originals.pop(key, None)
+        if not entry:
+            del self.data[key]
+        self._store()
+        self._rebuild()
+        self._refresh()
+        if field == "icon" and old:
+            for path in (old, os.path.join(self.copy_dir, os.path.basename(old))):
+                if os.path.isfile(path):
+                    os.remove(path)
+
+    def _set_icon(self, key, source):
+        dest = os.path.join(self.dir, f"icon_{key}_{time.time_ns()}.png")
+        try:
+            bitmap = (ImageLoader.loadBitmap(
+                source, None, float(ICON_SIZE), float(ICON_SIZE), True)
+                or BitmapFactory.decodeFile(source))
+            width, height = bitmap.getWidth(), bitmap.getHeight()
+            side = min(width, height)
+            square = Bitmap.createBitmap(
+                bitmap, (width - side) // 2, (height - side) // 2, side, side)
+            square = Bitmap.createScaledBitmap(square, ICON_SIZE, ICON_SIZE, True)
+            stream = FileOutputStream(dest)
+            try:
+                square.compress(CompressFormat.PNG, 100, stream)
+            finally:
+                stream.close()
+            self._change(key, "icon", dest)
+            self._message("Icon saved")
+        except Exception as e:
+            log(f"[ChannelEditor] {e}")
+            self._message("Could not use that image")
+
+    def _reset(self, key):
+        self._change(key, "name", None)
+        self._change(key, "icon", None)
+        self.set_setting(f"name_{key}", "", reload_settings=True)
+        self._message("Channel reset")
+
+    def _on_menu(self, context):
+        chat = context.get("chat")
+        if chat is None:
+            return self._message("Open a channel or group profile first")
+        self.set_setting("recent", str(chat.id), reload_settings=True)
+        self._message("Now open the plugin settings to edit it")
+
+    def _message(self, text):
+        from ui.bulletin import BulletinHelper
+        run_on_ui_thread(lambda: BulletinHelper.show_info(text))
+
+
+    def _title(self, key):
+        chat = self._chat(key)
+        return self.data.get(key, {}).get("name") or (str(chat.title) if chat else key)
+
+    def _row(self, key, title=None):
+        entry = self.data.get(key, {})
+        changes = [w for w in ("name", "icon") if w in entry]
+        return Text(
+            text=title or self._title(key),
+            subtext="Custom " + " and ".join(changes) if changes else None,
+            icon="msg_channel",
+            create_sub_fragment=lambda: self._editor(key))
+
+    def _editor(self, key):
+        return [
+            Header(text=self._title(key)),
+            Input(key=f"name_{key}", text="Name", icon="msg_edit",
+                  default=self.data.get(key, {}).get("name", ""),
+                  subtext="Leave empty for the real name",
+                  on_change=lambda v: self._change(key, "name", v.strip())),
+            Text(text="Choose icon", icon="msg_photos",
+                 create_sub_fragment=lambda: self._files(key, STORAGE)),
+            Switch(key=f"show_{key}", text="Always show message text", default=False),
+            Divider(),
+            Text(text="Reset name and icon", red=True,
+                 on_click=lambda _: self._reset(key)),
+        ]
+
+    def _picker(self):
+        chats = {str(c.id): str(c.title)
+                 for c in self._dialog_chats([UserConfig.selectedAccount])}
+        return [Header(text="Channels and groups")] + [
+            self._row(k, t) for k, t in sorted(chats.items(), key=lambda x: x[1].lower())]
+
+    def _files(self, key, folder):
+        items = [Header(text=folder)]
+        if folder != STORAGE:
+            items.append(Text(
+                text="Up one folder", icon="msg_arrow_back",
+                create_sub_fragment=lambda: self._files(key, os.path.dirname(folder))))
+        try:
+            names = sorted(os.listdir(folder), key=str.lower)
+        except OSError:
+            return items + [Text(text="Cannot read this folder",
+                                 subtext="Check storage permission")]
+        for name in names:
+            path = os.path.join(folder, name)
+            if name.startswith("."):
+                continue
+            if os.path.isdir(path):
+                items.append(Text(text=name, icon="msg_folders",
+                                  create_sub_fragment=lambda p=path: self._files(key, p)))
+            elif name.lower().endswith(IMAGE_EXTS):
+                items.append(Text(text=name, icon="msg_photos", accent=True,
+                                  on_click=lambda _, p=path: self._set_icon(key, p)))
+        return items
+
+    def _toggle(self, value):
+        self.active = bool(value)
+        if not self.active:
+            self._restore(list(self.data))
+        self._rebuild()
+        self._refresh()
+
+    def _copy_report(self, _):
+        lines = [f"v{__version__} hide={self.get_setting('hide', True)} "
+                 f"failed hooks: {self.failed or 'none'}"] + (self.reports or ["nothing seen"])
+        AndroidUtilities.addToClipboard("\n".join(lines))
+        self._message("Report copied")
+
+    def create_settings(self):
+        items = [
+            Switch(key="enabled", text="Enable plugin", default=True, on_change=self._toggle),
+            Header(text="Notifications"),
+            Switch(key="hide", text="Hide channel message text", default=True),
+            Switch(key="groups", text="Also hide in groups", default=False),
+            Header(text="Channels"),
+            Text(text="Choose a channel", icon="msg_add", accent=True,
+                 create_sub_fragment=self._picker),
+        ]
+        recent = self.get_setting("recent", "")
+        keys = list(self.data)
+        if recent and recent not in keys:
+            keys.insert(0, recent)
+        items += [self._row(k) for k in keys]
+        items += [Divider(), Text(text="Copy troubleshooting report", icon="msg_copy",
+                                  on_click=self._copy_report)]
+        return items
